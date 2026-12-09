@@ -177,7 +177,14 @@ namespace ctranslate2 {
       for (auto& promise : promises)
         futures.emplace_back(promise.get_future());
 
-      post_examples(examples, max_batch_size, batch_type, std::move(promises), func);
+      try {
+        post_examples(examples, max_batch_size, batch_type, std::move(promises), func);
+      } catch (...) {
+        // Unposted promises have been destroyed; wait for the jobs that were posted.
+        for (const auto& future : futures)
+          future.wait();
+        throw;
+      }
 
       return futures;
     }

@@ -3,6 +3,10 @@
 #include <ctranslate2/decoding.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <new>
 #include <unordered_set>
 
 #include "test_utils.h"
@@ -101,6 +105,58 @@ class SearchVariantTest : public ::testing::TestWithParam<size_t> {
 
 static Translator default_translator(Device device = Device::CPU) {
   return Translator(default_model_dir(), device);
+}
+
+TEST(TranslatorTest, PartialBatchSubmissionWaitsForPostedJobs) {
+  using namespace std::chrono_literals;
+
+  class TestTranslator : public Translator {
+  public:
+    using Translator::Translator;
+    using Translator::post_examples;
+  };
+
+  struct State {
+    std::promise<void> submission_failed;
+    std::promise<void> finish_job;
+    std::future<void> can_finish = finish_job.get_future();
+    std::atomic<bool> job_finished{false};
+    size_t batches_submitted = 0;
+  } state;
+
+  struct BatchWork {
+    State& state;
+    bool original = true;
+
+    explicit BatchWork(State& state) : state(state) {}
+
+    BatchWork(const BatchWork& other) : state(other.state), original(false) {
+      // Copies of the original functor are made once per batch during submission.
+      if (other.original && ++state.batches_submitted == 2) {
+        state.submission_failed.set_value();
+        throw std::bad_alloc();
+      }
+    }
+
+    std::vector<int> operator()(models::SequenceToSequenceReplica&, const Batch&) const {
+      state.can_finish.wait();
+      state.job_finished = true;
+      return {1};
+    }
+  };
+
+  TestTranslator translator(default_model_dir(), Device::CPU);
+  const auto examples = load_examples({{{"a"}, {"b"}, {"c"}}});
+  auto submission_failed = state.submission_failed.get_future();
+  auto result = std::async(std::launch::async, [&] {
+    translator.post_examples<int>(examples, 1, BatchType::Examples, BatchWork(state));
+  });
+
+  EXPECT_EQ(submission_failed.wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(result.wait_for(100ms), std::future_status::timeout);
+  state.finish_job.set_value();
+  EXPECT_THROW(result.get(), std::bad_alloc);
+  EXPECT_TRUE(state.job_finished.load());
 }
 
 #ifdef CT2_WITH_MPS
